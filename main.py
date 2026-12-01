@@ -196,7 +196,8 @@ async def moderate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
         notice_text = (
             f"🚫 تم حظر {mention} ({MAX_WARNINGS}/{MAX_WARNINGS}).\n"
-            "خلي ميدسبارك تنفعك"
+            f"السبب: إرسال {MAX_WARNINGS} روابط مشبوهة.\n"
+            "نتمنى لكم رحلة ممتعة"
         )
         logger.info(
             "Banned %s in chat %s after reaching %s warnings.",
@@ -207,7 +208,7 @@ async def moderate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     else:
         notice_text = (
             f"⚠️ تحذير لـ {mention} ({current_warns}/{MAX_WARNINGS}).\n"
-            "يُمنع نشر روابط Medspark هنا؛ التزم بالنظام."
+            "السبب: إرسال روابط مشبوهة."
         )
         logger.info(
             "Warned %s in chat %s (%s/%s).",
