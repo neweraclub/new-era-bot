@@ -71,6 +71,12 @@ WELCOME_DEDUP_SECONDS = 30.0
 # In-memory warning tracker: {chat_id: {offender_key: count}}
 warnings_store: dict[str, dict[str, int]] = {}
 
+# In-memory offender metadata: {chat_id: {offender_key: {"id", "name", "username", "is_channel"}}}
+offenders_meta: dict[str, dict[str, dict[str, object]]] = {}
+
+# In-memory banned list per chat: {chat_id: {offender_key: {"id", "name", "username", "is_channel"}}}
+banned_store: dict[str, dict[str, dict[str, object]]] = {}
+
 # Deduplicate rapid chat_member + NEW_CHAT_MEMBERS events: {(chat_id, user_id): monotonic_ts}
 recent_welcomes: dict[tuple[int, int], float] = {}
 
@@ -232,6 +238,16 @@ async def welcome_on_chat_member(
 
     was_member = _is_active_member(chat_member.old_chat_member)
     is_member = _is_active_member(chat_member.new_chat_member)
+
+    # Keep banned_store in sync if an admin unbans a user via Telegram UI.
+    if (
+        chat_member.old_chat_member.status == ChatMemberStatus.BANNED
+        and chat_member.new_chat_member.status != ChatMemberStatus.BANNED
+    ):
+        chat_banned = banned_store.get(str(chat.id))
+        if chat_banned:
+            chat_banned.pop(str(chat_member.new_chat_member.user.id), None)
+
     if not was_member and is_member:
         await send_group_welcome(chat.id, chat_member.new_chat_member.user, context)
 
@@ -313,13 +329,31 @@ async def _enforce_link_moderation(
 
     if is_channel_sender and sender_chat:
         offender_key = f"channel:{sender_chat.id}"
-        mention = html.escape(sender_chat.title or "القناة")
+        offender_name = sender_chat.title or "القناة"
+        offender_username = (sender_chat.username or "").lower()
+        mention = html.escape(offender_name)
+        meta: dict[str, object] = {
+            "id": sender_chat.id,
+            "name": offender_name,
+            "username": offender_username,
+            "is_channel": True,
+        }
     elif user:
         offender_key = str(user.id)
-        safe_name = html.escape(user.first_name or "مستخدم")
+        offender_name = user.first_name or "مستخدم"
+        offender_username = (user.username or "").lower()
+        safe_name = html.escape(offender_name)
         mention = f'<a href="tg://user?id={user.id}">{safe_name}</a>'
+        meta = {
+            "id": user.id,
+            "name": offender_name,
+            "username": offender_username,
+            "is_channel": False,
+        }
     else:
         return
+
+    offenders_meta.setdefault(chat_key, {})[offender_key] = meta
 
     chat_warnings = warnings_store.setdefault(chat_key, {})
     current_warns = chat_warnings.get(offender_key, 0) + 1
@@ -347,7 +381,8 @@ async def _enforce_link_moderation(
                 exc,
             )
 
-        chat_warnings[offender_key] = 0
+        chat_warnings.pop(offender_key, None)
+        banned_store.setdefault(chat_key, {})[offender_key] = meta
 
         notice_text = (
             f"🚫 تم حظر {mention} ({MAX_WARNINGS}/{MAX_WARNINGS}).\n"
@@ -388,6 +423,294 @@ async def _enforce_link_moderation(
         )
 
 
+def _format_offender_mention(
+    offender_key: str, meta: Optional[dict[str, object]] = None
+) -> str:
+    if meta:
+        name = html.escape(str(meta.get("name") or offender_key))
+        if meta.get("is_channel"):
+            return name
+        target_id = meta.get("id", offender_key)
+        return f'<a href="tg://user?id={target_id}">{name}</a>'
+
+    if offender_key.startswith("channel:"):
+        return f"<code>{html.escape(offender_key)}</code>"
+    return f'<a href="tg://user?id={html.escape(offender_key)}">{html.escape(offender_key)}</a>'
+
+
+async def _require_group_admin(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> bool:
+    message = update.effective_message
+    chat = update.effective_chat
+    if not message or not chat:
+        return False
+
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        try:
+            await message.reply_text("ℹ️ استخدم هذا الأمر داخل المجموعة.")
+        except TelegramError:
+            pass
+        return False
+
+    if not await is_admin_or_anonymous(update, context):
+        try:
+            await message.reply_text("⛔ هذه الأوامر للمشرفين فقط!")
+        except TelegramError:
+            pass
+        return False
+
+    return True
+
+
+def _resolve_target(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_key: str,
+) -> Optional[tuple[str, int, bool, Optional[dict[str, object]]]]:
+    """Resolve target offender from command args (ID / @username) or replied message."""
+    message = update.effective_message
+    chat = update.effective_chat
+    chat_meta = offenders_meta.get(chat_key, {})
+    chat_banned = banned_store.get(chat_key, {})
+
+    args = getattr(context, "args", None) or []
+    if args:
+        raw = args[0].strip()
+        if raw.startswith("@"):
+            needle = raw[1:].lower()
+            for store in (chat_meta, chat_banned):
+                for key, info in store.items():
+                    if str(info.get("username") or "").lower() == needle:
+                        return (
+                            key,
+                            int(info["id"]),
+                            bool(info.get("is_channel")),
+                            info,
+                        )
+            return None
+
+        if raw.startswith("channel:"):
+            try:
+                ch_id = int(raw.split(":", 1)[1])
+            except ValueError:
+                return None
+            info = chat_meta.get(raw) or chat_banned.get(raw)
+            return (raw, ch_id, True, info)
+
+        try:
+            user_id = int(raw)
+        except ValueError:
+            return None
+        key = str(user_id)
+        info = chat_meta.get(key) or chat_banned.get(key)
+        return (key, user_id, False, info)
+
+    reply = message.reply_to_message if message else None
+    if reply and chat:
+        if reply.sender_chat and reply.sender_chat.id != chat.id:
+            key = f"channel:{reply.sender_chat.id}"
+            info = chat_meta.get(key) or {
+                "id": reply.sender_chat.id,
+                "name": reply.sender_chat.title or "القناة",
+                "username": (reply.sender_chat.username or "").lower(),
+                "is_channel": True,
+            }
+            return (key, reply.sender_chat.id, True, info)
+        if reply.from_user:
+            target_user = reply.from_user
+            key = str(target_user.id)
+            info = chat_meta.get(key) or {
+                "id": target_user.id,
+                "name": target_user.first_name or "مستخدم",
+                "username": (target_user.username or "").lower(),
+                "is_channel": False,
+            }
+            return (key, target_user.id, False, info)
+
+    return None
+
+
+async def warns_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_group_admin(update, context):
+        return
+
+    chat = update.effective_chat
+    message = update.effective_message
+    if not chat or not message:
+        return
+
+    chat_key = str(chat.id)
+    chat_warnings = warnings_store.get(chat_key, {})
+    chat_meta = offenders_meta.get(chat_key, {})
+    chat_banned = banned_store.get(chat_key, {})
+
+    active_warns = [
+        (key, count) for key, count in chat_warnings.items() if count > 0
+    ]
+
+    lines = ["📋 <b>سجل المخالفات في المجموعة</b>\n", "<b>⚠️ المحذرون حالياً:</b>"]
+    if active_warns:
+        for key, count in active_warns:
+            mention = _format_offender_mention(key, chat_meta.get(key))
+            lines.append(
+                f"• {mention} — ({count}/{MAX_WARNINGS}) | ID: <code>{html.escape(key)}</code>"
+            )
+    else:
+        lines.append("• لا يوجد أعضاء محذرون حالياً.")
+
+    lines.append("\n<b>🚫 المحظورون (بواسطة البوت):</b>")
+    if chat_banned:
+        for key, info in chat_banned.items():
+            mention = _format_offender_mention(key, info)
+            lines.append(f"• {mention} | ID: <code>{html.escape(key)}</code>")
+    else:
+        lines.append("• لا يوجد أعضاء محظورون حالياً.")
+
+    lines.append(
+        "\n<i>لإزالة تحذير واحد:</i> <code>/unwarn ID</code> (أو بالرد على رسالة العضو)\n"
+        "<i>لفك الحظر:</i> <code>/unban ID</code>"
+    )
+
+    try:
+        await message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    except TelegramError as exc:
+        logger.warning("Failed to send /warns list in chat %s: %s", chat.id, exc)
+
+
+async def bans_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_group_admin(update, context):
+        return
+
+    chat = update.effective_chat
+    message = update.effective_message
+    if not chat or not message:
+        return
+
+    chat_key = str(chat.id)
+    chat_banned = banned_store.get(chat_key, {})
+
+    lines = ["<b>🚫 قائمة المحظورين (بواسطة البوت):</b>"]
+    if chat_banned:
+        for key, info in chat_banned.items():
+            mention = _format_offender_mention(key, info)
+            lines.append(f"• {mention} | ID: <code>{html.escape(key)}</code>")
+        lines.append("\n<i>لفك الحظر:</i> <code>/unban ID</code>")
+    else:
+        lines.append("• لا يوجد أعضاء محظورون مسجلون حالياً.")
+
+    try:
+        await message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    except TelegramError as exc:
+        logger.warning("Failed to send /bans list in chat %s: %s", chat.id, exc)
+
+
+async def unwarn_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_group_admin(update, context):
+        return
+
+    chat = update.effective_chat
+    message = update.effective_message
+    if not chat or not message:
+        return
+
+    chat_key = str(chat.id)
+    resolved = _resolve_target(update, context, chat_key)
+    if not resolved:
+        await message.reply_text(
+            "ℹ️ رد على رسالة العضو بـ <code>/unwarn</code> أو اكتب <code>/unwarn ID</code> (يمكنك نسخ الـ ID من <code>/warns</code>).",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    offender_key, _, _, info = resolved
+    mention = _format_offender_mention(offender_key, info)
+    chat_warnings = warnings_store.setdefault(chat_key, {})
+    current = chat_warnings.get(offender_key, 0)
+
+    if current <= 0:
+        await message.reply_text(
+            f"ℹ️ {mention} ليس لديه أي تحذيرات حالياً.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    new_count = current - 1
+    if new_count == 0:
+        chat_warnings.pop(offender_key, None)
+    else:
+        chat_warnings[offender_key] = new_count
+
+    logger.info(
+        "Admin removed 1 warning from %s in chat %s (%s/%s).",
+        offender_key,
+        chat.id,
+        new_count,
+        MAX_WARNINGS,
+    )
+    await message.reply_text(
+        f"✅ تم إزالة تحذير واحد من {mention}.\n"
+        f"التحذيرات الحالية: ({new_count}/{MAX_WARNINGS}).",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def unban_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_group_admin(update, context):
+        return
+
+    chat = update.effective_chat
+    message = update.effective_message
+    if not chat or not message:
+        return
+
+    chat_key = str(chat.id)
+    resolved = _resolve_target(update, context, chat_key)
+    if not resolved:
+        await message.reply_text(
+            "ℹ️ اكتب <code>/unban ID</code> (يمكنك نسخ الـ ID من <code>/bans</code> أو <code>/warns</code>) أو رد على رسالة قديمة للعضو.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    offender_key, target_id, is_channel, info = resolved
+    mention = _format_offender_mention(offender_key, info)
+
+    try:
+        if is_channel:
+            await context.bot.unban_chat_sender_chat(
+                chat_id=chat.id,
+                sender_chat_id=target_id,
+            )
+        else:
+            await context.bot.unban_chat_member(
+                chat_id=chat.id,
+                user_id=target_id,
+                only_if_banned=True,
+            )
+    except TelegramError as exc:
+        logger.warning(
+            "Failed to unban %s in chat %s: %s",
+            offender_key,
+            chat.id,
+            exc,
+        )
+        await message.reply_text(
+            f"⚠️ تعذر فك الحظر عن <code>{html.escape(offender_key)}</code>: {html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    banned_store.get(chat_key, {}).pop(offender_key, None)
+    warnings_store.get(chat_key, {}).pop(offender_key, None)
+    logger.info("Admin unbanned %s in chat %s.", offender_key, chat.id)
+
+    await message.reply_text(
+        f"✅ تم فك الحظر عن {mention} (<code>{html.escape(offender_key)}</code>) ويمكنه الانضمام مجدداً.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.exception(
         "Unhandled exception while processing Telegram update:",
@@ -398,6 +721,10 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 def build_ptb_app(bot_token: str) -> Application:
     application = Application.builder().token(bot_token).updater(None).build()
     application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("warns", warns_command))
+    application.add_handler(CommandHandler("bans", bans_command))
+    application.add_handler(CommandHandler("unwarn", unwarn_command))
+    application.add_handler(CommandHandler("unban", unban_command))
     application.add_handler(
         ChatMemberHandler(welcome_on_chat_member, ChatMemberHandler.CHAT_MEMBER)
     )
