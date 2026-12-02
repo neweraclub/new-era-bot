@@ -20,6 +20,8 @@ from telegram.ext import (
     filters,
 )
 
+from games import games_command, is_games_trigger, register_game_handlers
+
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
@@ -324,7 +326,12 @@ async def moderate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not update.message:
         return
 
-    # 3. Reply with group rules when someone says قوانين / القوانين.
+    # 3. Launch games menu when someone says ألعاب / العاب.
+    if is_games_trigger(update.message):
+        await games_command(update, context)
+        return
+
+    # 4. Reply with group rules when someone says قوانين / القوانين.
     if is_asking_rules(update.message):
         try:
             await update.message.reply_text(
@@ -336,7 +343,7 @@ async def moderate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             logger.warning("Failed to send rules in chat %s: %s", chat.id, exc)
         return
 
-    # 4. Reply when someone calls 3aldjia.
+    # 5. Reply when someone calls 3aldjia.
     if is_calling_bot(update.message):
         try:
             await update.message.reply_text(
@@ -776,6 +783,7 @@ def build_ptb_app(bot_token: str) -> Application:
     application.add_handler(CommandHandler("bans", bans_command))
     application.add_handler(CommandHandler("unwarn", unwarn_command))
     application.add_handler(CommandHandler("unban", unban_command))
+    register_game_handlers(application)
     application.add_handler(
         ChatMemberHandler(welcome_on_chat_member, ChatMemberHandler.CHAT_MEMBER)
     )
