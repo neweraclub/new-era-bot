@@ -36,11 +36,24 @@ WELCOME_TEXT = (
     "اضغط على Start وبدا تخدم على روحك بلا ما تضيعلي وقتي!"
 )
 
+RULES_BLOCK = (
+    "<blockquote><b>📜 قوانين المجموعة:</b>\n"
+    "1️⃣ السب ممنوع منعاً باتاً.\n"
+    "2️⃣ أي قلة احترام ممنوعة بجميع أنواعها.\n"
+    "3️⃣ أي ذكر لأي أستاذ جامعي أو أحد أفراد الطاقم الجامعي بأي قلة احترام محرّم تحريماً تاماً.\n"
+    "4️⃣ إرسال أي روابط ممنوع.</blockquote>"
+)
+
+RULES_TEXT = (
+    "👓⚡️ <b>قوانين مجموعة New Era</b> (تحت إشراف علجية):\n"
+    f"{RULES_BLOCK}\n"
+    "كلش يمشي بالنظام وبالمسطرة 📏 — الالتزام واجب على الجميع!"
+)
+
 GROUP_WELCOME_TEMPLATE = (
     "أهلاً بك {mention} في New Era 👓⚡️ (مع علجية المسؤولة الإدارية الصارمة).\n"
-    "<blockquote>هنا ماكانش التمسخير وماكانش التأخير!\n"
-    "• كلش يمشي بالنظام وبالمسطرة 📏\n"
-    "• اللي يخدم نيشان نعاونوه، واللي يكثر الهدرة... يعرف واش يستناه 👀</blockquote>\n"
+    "هنا ماكانش التمسخير وماكانش التأخير! كلش يمشي بالنظام وبالمسطرة 📏\n"
+    f"{RULES_BLOCK}\n"
     "التزم بالقوانين وبدا تخدم على روحك بلا ما تضيعلي وقتي!"
 )
 
@@ -52,6 +65,8 @@ BOT_CALL_REPLY_TEXT = (
     "• أي مخالفة تساوي حذف فوري وتحذير، وعند 3 تحذيرات = حظر مباشر 🚫</blockquote>\n"
     "اللي يخدم نيشان مرحبا بيه، وبلا ما تضيعولي وقتي! 👀"
 )
+
+RULES_TRIGGER_PATTERN = re.compile(r"(?<!\w)(?:ال)?قوانين(?!\w)")
 
 CALL_BOT_PATTERN = re.compile(
     r"(?<![\w@])(?:@rabbatelbaytbot|3aldjia|علجي[ةه])(?!\w)",
@@ -112,6 +127,12 @@ def contains_blocked_link(message: Message) -> bool:
             return True
 
     return False
+
+
+def is_asking_rules(message: Message) -> bool:
+    """Return True if message asks for قوانين / القوانين."""
+    text = message.text or message.caption or ""
+    return bool(text and RULES_TRIGGER_PATTERN.search(text))
 
 
 def is_calling_bot(message: Message) -> bool:
@@ -270,6 +291,19 @@ async def welcome_on_new_members(
         await send_group_welcome(chat.id, new_member, context, thread_id=thread_id)
 
 
+async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_message:
+        return
+
+    try:
+        await update.effective_message.reply_text(
+            RULES_TEXT,
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError as exc:
+        logger.warning("Failed to send /rules message: %s", exc)
+
+
 async def moderate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     chat = update.effective_chat
@@ -278,7 +312,7 @@ async def moderate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not message or not chat:
         return
 
-    # 1. Link moderation in groups & supergroups takes priority over call-out replies.
+    # 1. Link moderation in groups & supergroups takes priority over replies.
     if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and contains_blocked_link(
         message
     ):
@@ -286,8 +320,24 @@ async def moderate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await _enforce_link_moderation(update, context)
             return
 
-    # 2. Reply when someone calls 3aldjia (ignore edits to avoid duplicate replies).
-    if update.message and is_calling_bot(update.message):
+    # 2. Ignore edits for keyword replies so we don't double-reply.
+    if not update.message:
+        return
+
+    # 3. Reply with group rules when someone says قوانين / القوانين.
+    if is_asking_rules(update.message):
+        try:
+            await update.message.reply_text(
+                RULES_TEXT,
+                parse_mode=ParseMode.HTML,
+            )
+            logger.info("Sent group rules in chat %s.", chat.id)
+        except TelegramError as exc:
+            logger.warning("Failed to send rules in chat %s: %s", chat.id, exc)
+        return
+
+    # 4. Reply when someone calls 3aldjia.
+    if is_calling_bot(update.message):
         try:
             await update.message.reply_text(
                 BOT_CALL_REPLY_TEXT,
@@ -721,6 +771,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 def build_ptb_app(bot_token: str) -> Application:
     application = Application.builder().token(bot_token).updater(None).build()
     application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("rules", rules_command))
     application.add_handler(CommandHandler("warns", warns_command))
     application.add_handler(CommandHandler("bans", bans_command))
     application.add_handler(CommandHandler("unwarn", unwarn_command))
