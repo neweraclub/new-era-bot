@@ -1,14 +1,16 @@
 """Interactive Algerian Medical QCM/QCS Quiz (FR / EN) & Personalized Roast Game for 3aldjia Bot."""
 
+import asyncio
 import html
 import logging
 import random
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
-from telegram.constants import ParseMode
+from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
@@ -17,11 +19,8 @@ from telegram.ext import (
     ContextTypes,
 )
 
-from extra_games_bank import (
-    EMOJI_RIDDLES,
-    GENERAL_BATTLE_QUESTIONS,
-    EmojiRiddle,
-)
+from battle_questions_ar import ARABIC_BATTLE_QUESTIONS, BattleQuestion
+from extra_games_bank import EMOJI_RIDDLES, EmojiRiddle, LocalizedEmoji
 from questions_bank import (
     MODULES_BY_YEAR,
     QUESTIONS,
@@ -57,6 +56,9 @@ ROAST_MESSAGES: tuple[str, ...] = (
 
 SESSION_TTL_SECONDS = 7200.0
 MAX_SESSIONS = 500
+DAILY_BATTLE_QUESTIONS = 10
+BATTLE_COUNTDOWN_STEP_SECONDS = 1.0
+ALGERIA_TZ = timezone(timedelta(hours=1))
 
 # Active session state keyed by (chat_id, user_id, message_id).
 game_sessions: dict[tuple[int, int, int], dict[str, Any]] = {}
@@ -73,11 +75,17 @@ emoji_sessions: dict[tuple[int, int, int], dict[str, Any]] = {}
 # Active group speed battle rounds keyed by (chat_id, message_id) — open to all group members.
 battle_rounds: dict[tuple[int, int], dict[str, Any]] = {}
 
-# Per-chat speed battle leaderboard: {chat_id: {user_id: {"name": str, "points": int}}}
+# Per-chat daily speed battle leaderboard: {chat_id: {user_id: {"name": str, "points": int}}}
 battle_leaderboard: dict[int, dict[int, dict[str, Any]]] = {}
 
-# Recent speed battle question IDs per chat to avoid immediate repeats.
-battle_seen_ids: dict[int, set[str]] = {}
+# Tracks Algeria calendar date (YYYY-MM-DD) for daily reset per chat.
+battle_day: dict[int, str] = {}
+
+# Question IDs already shown today per chat (prevents same-day duplicates).
+battle_daily_used_ids: dict[int, set[str]] = {}
+
+# Active countdown background tasks keyed by (chat_id, message_id).
+battle_tasks: dict[tuple[int, int], asyncio.Task[Any]] = {}
 
 
 def is_games_trigger(message: Message) -> bool:
@@ -476,6 +484,31 @@ def _build_roast_keyboard() -> InlineKeyboardMarkup:
 # ==================== Medical Emoji Riddle Helpers ====================
 
 
+def _get_localized_emoji(riddle: EmojiRiddle, lang: str) -> LocalizedEmoji:
+    if lang == "en" and "en" in riddle:
+        return riddle["en"]
+    return riddle["fr"]
+
+
+def _build_emoji_language_text() -> str:
+    return (
+        "🧩 <b>خمن المرض بالإيموجي (Medical Emoji Riddle)</b>\n"
+        "اختر <b>لغة الإجابات والشرح</b> / Choose your language:"
+    )
+
+
+def _build_emoji_language_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🇫🇷 Français", callback_data="game:emoji:lang:fr"),
+                InlineKeyboardButton("🇬🇧 English", callback_data="game:emoji:lang:en"),
+            ],
+            [InlineKeyboardButton("⬅️ رجوع للألعاب", callback_data="game:med:menu")],
+        ]
+    )
+
+
 def _pick_emoji_riddle(seen_ids: set[str]) -> Optional[EmojiRiddle]:
     if not EMOJI_RIDDLES:
         return None
@@ -487,15 +520,18 @@ def _pick_emoji_riddle(seen_ids: set[str]) -> Optional[EmojiRiddle]:
 
 
 def _format_emoji_question_text(
-    riddle: EmojiRiddle, shuffled_options: list[str]
+    riddle: EmojiRiddle, lang: str, shuffled_options: list[str]
 ) -> str:
+    loc = _get_localized_emoji(riddle, lang)
+    lang_badge = "🇬🇧 EN" if lang == "en" else "🇫🇷 FR"
+    hint_label = "Specialty" if lang == "en" else "التخصص"
     option_lines = [
         f"<b>{_letter_for_index(i)}.</b> {html.escape(opt)}"
         for i, opt in enumerate(shuffled_options)
     ]
     return (
-        "🧩 <b>خمن المرض بالإيموجي!</b>\n"
-        f"<i>التخصص: {html.escape(riddle['hint'])}</i>\n\n"
+        f"🧩 <b>خمن المرض بالإيموجي!</b> ({lang_badge})\n"
+        f"<i>{hint_label}: {html.escape(loc['hint'])}</i>\n\n"
         f"<blockquote>{riddle['emojis']}</blockquote>\n\n"
         + "\n".join(option_lines)
     )
@@ -510,30 +546,75 @@ def _build_emoji_question_keyboard(num_options: int) -> InlineKeyboardMarkup:
                 )
                 for i in range(num_options)
             ],
-            [InlineKeyboardButton("⬅️ رجوع للألعاب", callback_data="game:med:menu")],
+            [
+                InlineKeyboardButton("🌐 تغيير اللغة", callback_data="game:emoji:start"),
+                InlineKeyboardButton("⬅️ رجوع للألعاب", callback_data="game:med:menu"),
+            ],
         ]
     )
 
 
-def _build_emoji_result_keyboard() -> InlineKeyboardMarkup:
+def _build_emoji_result_keyboard(lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("🔄 لغز إيموجي آخر", callback_data="game:emoji:next")],
-            [InlineKeyboardButton("⬅️ رجوع للألعاب", callback_data="game:med:menu")],
+            [
+                InlineKeyboardButton(
+                    "🔄 لغز إيموجي آخر", callback_data=f"game:emoji:next:{lang}"
+                )
+            ],
+            [
+                InlineKeyboardButton("🌐 تغيير اللغة", callback_data="game:emoji:start"),
+                InlineKeyboardButton("⬅️ رجوع للألعاب", callback_data="game:med:menu"),
+            ],
         ]
     )
 
 
-# ==================== Group Speed Battle Helpers ====================
+# ==================== Group Speed Battle Helpers (Daily 10Q Arabic) ====================
 
 
-def _build_battle_menu_text() -> str:
+def _today_algeria_str() -> str:
+    return datetime.now(ALGERIA_TZ).date().isoformat()
+
+
+def _ensure_battle_day(chat_id: int) -> str:
+    """Reset daily points & used questions automatically when a new day starts."""
+    today = _today_algeria_str()
+    if battle_day.get(chat_id) != today:
+        battle_day[chat_id] = today
+        battle_leaderboard[chat_id] = {}
+        battle_daily_used_ids[chat_id] = set()
+    return today
+
+
+async def _is_battle_admin(
+    chat: Any, user_id: int, context: ContextTypes.DEFAULT_TYPE
+) -> bool:
+    if chat.type == ChatType.PRIVATE:
+        return True
+    try:
+        member = await context.bot.get_chat_member(chat.id, user_id)
+        return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+    except TelegramError as exc:
+        logger.warning(
+            "Failed to verify admin status for battle action in chat %s: %s",
+            chat.id,
+            exc,
+        )
+        return False
+
+
+def _build_battle_menu_text(chat_id: int) -> str:
+    today = _ensure_battle_day(chat_id)
+    used_today = len(battle_daily_used_ids.get(chat_id, set()))
+    total_bank = len(ARABIC_BATTLE_QUESTIONS)
     return (
-        "⚡ <b>تحدي السرعة الجماعي!</b>\n"
-        "<blockquote>كل أعضاء المجموعة يتنافسو في نفس الوقت — "
-        "أول واحد يضغط على الإجابة الصحيحة يربح نقطة في <b>🏆 ترتيب الخباشين</b>!\n"
-        "• كل عضو عندو محاولة واحدة فقط في كل سؤال 👀</blockquote>\n"
-        "اختر نوع التحدي:"
+        f"⚡ <b>تحدي السرعة الجماعي اليومي</b> ({today})\n"
+        f"<blockquote>• <b>{DAILY_BATTLE_QUESTIONS} أسئلة</b> ثقافة عامة بالعربية للجميع (أكثر من {total_bank} سؤال بدون تكرار في نفس اليوم!)\n"
+        "• أول واحد يجاوب صح يربح <b>+1 نقطة</b> في <b>🏆 ترتيب الخباشين</b>!\n"
+        "• الانتقال للسؤال التالي تلقائي بـ عدّاد <b>03 → 02 → 01</b>\n"
+        "• البدء وتصفير النقاط خاص <b>بالمشرفين فقط</b> 👓⚡️</blockquote>\n"
+        f"<i>الأسئلة المستخدمة اليوم: {used_today}/{total_bank}</i>"
     )
 
 
@@ -542,20 +623,20 @@ def _build_battle_menu_keyboard() -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton(
-                    "🩺 تحدي طبي سريع (Medical)",
-                    callback_data="game:battle:start:med",
+                    f"⚡ بدء تحدي اليوم ({DAILY_BATTLE_QUESTIONS} أسئلة — للمشرف)",
+                    callback_data="game:battle:start",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    "🌍 ثقافة عامة (General)",
-                    callback_data="game:battle:start:gen",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "🏆 ترتيب الخباشين (Leaderboard)",
+                    "🏆 ترتيب الخباشين اليومي",
                     callback_data="game:battle:board",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "🔄 تصفير نقاط اليوم (للمشرف)",
+                    callback_data="game:battle:reset",
                 )
             ],
             [InlineKeyboardButton("⬅️ رجوع للألعاب", callback_data="game:med:menu")],
@@ -564,9 +645,10 @@ def _build_battle_menu_keyboard() -> InlineKeyboardMarkup:
 
 
 def _format_leaderboard_lines(chat_id: int, limit: int = 5) -> str:
+    _ensure_battle_day(chat_id)
     board = battle_leaderboard.get(chat_id, {})
     if not board:
-        return "• ماكانش نقاط مازال — كون أول خباش في الترتيب! 🔥"
+        return "• ماكانش نقاط اليوم مازال — كون أول خباش في الترتيب! 🔥"
 
     medals = ("🥇", "🥈", "🥉")
     ranked = sorted(
@@ -582,48 +664,32 @@ def _format_leaderboard_lines(chat_id: int, limit: int = 5) -> str:
     return "\n".join(lines)
 
 
-def _pick_battle_question(chat_id: int, mode: str) -> Optional[dict[str, Any]]:
-    seen = battle_seen_ids.setdefault(chat_id, set())
-
-    if mode == "med":
-        qcs_pool = [q for q in QUESTIONS if q["type"].upper() == "QCS"]
-        if not qcs_pool:
-            return None
-        unseen = [q for q in qcs_pool if q["id"] not in seen]
-        if not unseen:
-            for q in qcs_pool:
-                seen.discard(q["id"])
-            unseen = qcs_pool
-        chosen = random.choice(unseen)
-        seen.add(chosen["id"])
-        loc = chosen["fr"]
-        clean_opts = [_strip_leading_letter(o) for o in loc["options"]]
-        return {
-            "id": chosen["id"],
-            "badge": f"🩺 {get_module_name(chosen['module_key'], 'fr')}",
-            "question": loc["question"],
-            "options": clean_opts,
-            "correct": chosen["correct"][0],
-            "explanation": loc["explanation"],
-        }
-
-    if not GENERAL_BATTLE_QUESTIONS:
+def _pick_daily_battle_question(chat_id: int) -> Optional[BattleQuestion]:
+    _ensure_battle_day(chat_id)
+    if not ARABIC_BATTLE_QUESTIONS:
         return None
-    unseen_g = [q for q in GENERAL_BATTLE_QUESTIONS if q["id"] not in seen]
-    if not unseen_g:
-        for q in GENERAL_BATTLE_QUESTIONS:
-            seen.discard(q["id"])
-        unseen_g = list(GENERAL_BATTLE_QUESTIONS)
-    chosen_g = random.choice(unseen_g)
-    seen.add(chosen_g["id"])
-    return {
-        "id": chosen_g["id"],
-        "badge": "🌍 ثقافة عامة",
-        "question": chosen_g["question"],
-        "options": list(chosen_g["options"]),
-        "correct": chosen_g["correct"],
-        "explanation": chosen_g["explanation"],
-    }
+    used_today = battle_daily_used_ids.setdefault(chat_id, set())
+    unseen = [q for q in ARABIC_BATTLE_QUESTIONS if q["id"] not in used_today]
+    if not unseen:
+        # Exhausted all 300+ questions in a single day; safely cycle.
+        used_today.clear()
+        unseen = list(ARABIC_BATTLE_QUESTIONS)
+    chosen = random.choice(unseen)
+    used_today.add(chosen["id"])
+    return chosen
+
+
+def _format_battle_question_text(qdata: BattleQuestion, q_num: int, total_q: int) -> str:
+    option_lines = [
+        f"<b>{_letter_for_index(i)}.</b> {html.escape(opt)}"
+        for i, opt in enumerate(qdata["options"])
+    ]
+    return (
+        f"⚡ <b>تحدي السرعة الجماعي</b> | <code>السؤال {q_num}/{total_q}</code>\n"
+        "<i>أول واحد يجاوب صح يربح +1 نقطة (محاولة واحدة لكل عضو)! 🏆</i>\n\n"
+        f"❓ <b>{html.escape(qdata['question'])}</b>\n\n"
+        + "\n".join(option_lines)
+    )
 
 
 def _build_battle_question_keyboard(num_options: int) -> InlineKeyboardMarkup:
@@ -636,19 +702,21 @@ def _build_battle_question_keyboard(num_options: int) -> InlineKeyboardMarkup:
                 for i in range(num_options)
             ],
             [
-                InlineKeyboardButton("🏆 الترتيب", callback_data="game:battle:board"),
-                InlineKeyboardButton("⬅️ قائمة الألعاب", callback_data="game:med:menu"),
+                InlineKeyboardButton(
+                    "⏭️ تخطي السؤال (للمشرف)", callback_data="game:battle:skip"
+                )
             ],
         ]
     )
 
 
-def _build_battle_result_keyboard(mode: str) -> InlineKeyboardMarkup:
+def _build_battle_finished_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton(
-                    "⚡ جولة جديدة!", callback_data=f"game:battle:start:{mode}"
+                    f"⚡ تحدي جديد ({DAILY_BATTLE_QUESTIONS} أسئلة — للمشرف)",
+                    callback_data="game:battle:start",
                 )
             ],
             [
@@ -661,6 +729,98 @@ def _build_battle_result_keyboard(mode: str) -> InlineKeyboardMarkup:
             ],
         ]
     )
+
+
+def _cancel_battle_task(chat_id: int, message_id: int) -> None:
+    task = battle_tasks.pop((chat_id, message_id), None)
+    if task and not task.done():
+        task.cancel()
+
+
+async def _safe_bot_edit_message(
+    bot: Any,
+    chat_id: int,
+    message_id: int,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    try:
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+        )
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            logger.warning("Failed to edit battle message: %s", exc)
+    except TelegramError as exc:
+        logger.warning("TelegramError while editing battle message: %s", exc)
+
+
+async def _launch_battle_question(
+    bot: Any,
+    chat_id: int,
+    message_id: int,
+    q_num: int,
+    total_q: int,
+) -> None:
+    qdata = _pick_daily_battle_question(chat_id)
+    if not qdata:
+        return
+
+    now = time.monotonic()
+    battle_rounds[(chat_id, message_id)] = {
+        "q_num": q_num,
+        "total_q": total_q,
+        "question": qdata["question"],
+        "options": list(qdata["options"]),
+        "correct": qdata["correct"],
+        "explanation": qdata["explanation"],
+        "finished": False,
+        "winner_id": None,
+        "wrong_users": set(),
+        "started_at": now,
+        "updated_at": now,
+    }
+    await _safe_bot_edit_message(
+        bot=bot,
+        chat_id=chat_id,
+        message_id=message_id,
+        text=_format_battle_question_text(qdata, q_num, total_q),
+        reply_markup=_build_battle_question_keyboard(len(qdata["options"])),
+    )
+
+
+async def _countdown_and_next_question(
+    bot: Any,
+    chat_id: int,
+    message_id: int,
+    base_result_text: str,
+    next_q_num: int,
+    total_q: int,
+) -> None:
+    rkey = (chat_id, message_id)
+    try:
+        for sec in ("02", "01"):
+            await asyncio.sleep(BATTLE_COUNTDOWN_STEP_SECONDS)
+            await _safe_bot_edit_message(
+                bot=bot,
+                chat_id=chat_id,
+                message_id=message_id,
+                text=f"{base_result_text}\n\n⏳ <b>السؤال القادم ({next_q_num}/{total_q}) بعد: {sec}...</b>",
+                reply_markup=None,
+            )
+        await asyncio.sleep(BATTLE_COUNTDOWN_STEP_SECONDS)
+        await _launch_battle_question(bot, chat_id, message_id, next_q_num, total_q)
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:
+        logger.warning("Countdown task error in chat %s: %s", chat_id, exc)
+    finally:
+        if battle_tasks.get(rkey) is asyncio.current_task():
+            battle_tasks.pop(rkey, None)
 
 
 async def _safe_edit_message(
@@ -827,7 +987,7 @@ async def handle_game_callback(
 
     # Group Speed Battle is open to ALL members in the chat (no single-owner lock).
     if parts[1] == "battle":
-        await _handle_battle_callback(query, parts, chat_id, user, message_id)
+        await _handle_battle_callback(query, parts, message.chat, user, message_id, context)
         return
 
     # Enforce per-player ownership for solo games (QCM, Roast, Emoji).
@@ -1027,7 +1187,21 @@ async def _handle_emoji_callback(
     action = parts[2]
     skey = (chat_id, user_id, message_id)
 
-    if action in ("start", "next"):
+    if action == "start":
+        await query.answer()
+        await _safe_edit_message(
+            query,
+            _build_emoji_language_text(),
+            _build_emoji_language_keyboard(),
+        )
+        return
+
+    if action in ("lang", "next") and len(parts) == 4:
+        lang = parts[3]
+        if lang not in VALID_LANGS:
+            await query.answer("⚠️ لغة غير صالحة.", show_alert=True)
+            return
+
         prev = emoji_sessions.get(skey, {})
         seen_ids: set[str] = set(prev.get("seen_ids", set()))
         correct_count = int(prev.get("correct_count", 0))
@@ -1039,7 +1213,8 @@ async def _handle_emoji_callback(
             return
 
         seen_ids.add(riddle["id"])
-        indexed = list(enumerate(riddle["options"]))
+        loc = _get_localized_emoji(riddle, lang)
+        indexed = list(enumerate(loc["options"]))
         random.shuffle(indexed)
         shuffled_options = [opt for _, opt in indexed]
         correct_idx = next(
@@ -1047,6 +1222,7 @@ async def _handle_emoji_callback(
         )
 
         emoji_sessions[skey] = {
+            "lang": lang,
             "riddle": riddle,
             "options": shuffled_options,
             "correct": correct_idx,
@@ -1060,7 +1236,7 @@ async def _handle_emoji_callback(
         await query.answer()
         await _safe_edit_message(
             query,
-            _format_emoji_question_text(riddle, shuffled_options),
+            _format_emoji_question_text(riddle, lang, shuffled_options),
             _build_emoji_question_keyboard(len(shuffled_options)),
         )
         return
@@ -1086,7 +1262,9 @@ async def _handle_emoji_callback(
             await query.answer()
             return
 
+        lang: str = session.get("lang", "fr")
         riddle: EmojiRiddle = session["riddle"]
+        loc = _get_localized_emoji(riddle, lang)
         correct_idx: int = session["correct"]
         is_correct = chosen_idx == correct_idx
 
@@ -1112,11 +1290,11 @@ async def _handle_emoji_callback(
             f"{status}\n\n"
             f"✔️ <b>الإجابة الصحيحة:</b> <b>{_letter_for_index(correct_idx)}.</b> "
             f"{html.escape(options[correct_idx])}\n"
-            f"💡 <b>الشرح:</b> {html.escape(riddle['explanation'])}\n\n"
+            f"💡 <b>الشرح:</b> {html.escape(loc['explanation'])}\n\n"
             f"📊 <b>رصيدك:</b> {session['correct_count']}/{session['total_count']}"
         )
         await query.answer("✅ صحيح!" if is_correct else "❌ خطأ!")
-        await _safe_edit_message(query, result_text, _build_emoji_result_keyboard())
+        await _safe_edit_message(query, result_text, _build_emoji_result_keyboard(lang))
         return
 
     await query.answer()
@@ -1125,23 +1303,28 @@ async def _handle_emoji_callback(
 async def _handle_battle_callback(
     query: Any,
     parts: list[str],
-    chat_id: int,
+    chat: Any,
     user: Any,
     message_id: int,
+    context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
     action = parts[2]
+    chat_id = chat.id
     user_id = user.id
+
+    _ensure_battle_day(chat_id)
 
     if action == "menu":
         await query.answer()
         await _safe_edit_message(
-            query, _build_battle_menu_text(), _build_battle_menu_keyboard()
+            query, _build_battle_menu_text(chat_id), _build_battle_menu_keyboard()
         )
         return
 
     if action == "board":
+        today = _ensure_battle_day(chat_id)
         board_text = (
-            "🏆 <b>ترتيب الخباشين — تحدي السرعة الجماعي</b>\n\n"
+            f"🏆 <b>ترتيب الخباشين اليومي</b> ({today})\n\n"
             f"<blockquote>{_format_leaderboard_lines(chat_id, limit=10)}</blockquote>\n\n"
             "جاهزين للجولة الجاية؟ ⚡"
         )
@@ -1149,66 +1332,92 @@ async def _handle_battle_callback(
         await _safe_edit_message(query, board_text, _build_battle_menu_keyboard())
         return
 
-    if action == "start" and len(parts) == 4:
-        mode = parts[3]
-        if mode not in ("med", "gen"):
-            await query.answer("⚠️ نوع تحدي غير صالح.", show_alert=True)
+    if action == "reset":
+        if not await _is_battle_admin(chat, user_id, context):
+            await query.answer("⛔ المشرفون فقط يمكنهم تصفير نقاط اليوم!", show_alert=True)
             return
-
-        qdata = _pick_battle_question(chat_id, mode)
-        if not qdata:
-            await query.answer("⚠️ لا توجد أسئلة متوفرة حالياً.", show_alert=True)
-            return
-
-        now = time.monotonic()
-        battle_rounds[(chat_id, message_id)] = {
-            "mode": mode,
-            "badge": qdata["badge"],
-            "question": qdata["question"],
-            "options": qdata["options"],
-            "correct": qdata["correct"],
-            "explanation": qdata["explanation"],
-            "winner_id": None,
-            "wrong_users": set(),
-            "started_at": now,
-            "updated_at": now,
-        }
-
-        option_lines = [
-            f"<b>{_letter_for_index(i)}.</b> {html.escape(opt)}"
-            for i, opt in enumerate(qdata["options"])
-        ]
-        q_text = (
-            f"⚡ <b>تحدي السرعة الجماعي!</b> | {html.escape(qdata['badge'])}\n"
-            "<i>أول واحد يجاوب صح يربح +1 نقطة في 🏆 ترتيب الخباشين!</i>\n\n"
-            f"❓ <b>{html.escape(qdata['question'])}</b>\n\n"
-            + "\n".join(option_lines)
-        )
-        await query.answer("⚡ انطلق التحدي!")
+        _cancel_battle_task(chat_id, message_id)
+        battle_leaderboard[chat_id] = {}
+        await query.answer("🔄 تم تصفير نقاط اليوم!", show_alert=True)
         await _safe_edit_message(
-            query, q_text, _build_battle_question_keyboard(len(qdata["options"]))
+            query, _build_battle_menu_text(chat_id), _build_battle_menu_keyboard()
         )
+        return
+
+    if action == "start":
+        if not await _is_battle_admin(chat, user_id, context):
+            await query.answer("⛔ المشرفون فقط يمكنهم بدء تحدي اليوم!", show_alert=True)
+            return
+        _cancel_battle_task(chat_id, message_id)
+        await query.answer("⚡ انطلق تحدي اليوم (10 أسئلة)!")
+        await _launch_battle_question(
+            context.bot, chat_id, message_id, q_num=1, total_q=DAILY_BATTLE_QUESTIONS
+        )
+        return
+
+    if action == "skip":
+        if not await _is_battle_admin(chat, user_id, context):
+            await query.answer("⛔ المشرفون فقط يمكنهم تخطي السؤال!", show_alert=True)
+            return
+        rkey = (chat_id, message_id)
+        round_state = battle_rounds.get(rkey)
+        if not round_state or round_state.get("finished"):
+            await query.answer("ℹ️ تم إنهاء هذا السؤال بالفعل.")
+            return
+
+        round_state["finished"] = True
+        round_state["updated_at"] = time.monotonic()
+        q_num = int(round_state["q_num"])
+        total_q = int(round_state["total_q"])
+        correct_idx = int(round_state["correct"])
+        options: list[str] = round_state["options"]
+
+        base_text = (
+            f"⏭️ <b>تم تخطي السؤال ({q_num}/{total_q}) بواسطة المشرف</b>\n\n"
+            f"❓ {html.escape(round_state['question'])}\n"
+            f"✔️ <b>الإجابة الصحيحة:</b> <b>{_letter_for_index(correct_idx)}.</b> "
+            f"{html.escape(options[correct_idx])}\n"
+            f"💡 <b>الشرح:</b> {html.escape(round_state['explanation'])}\n\n"
+            f"<blockquote><b>🏆 ترتيب الخباشين اليومي:</b>\n"
+            f"{_format_leaderboard_lines(chat_id, limit=5)}</blockquote>"
+        )
+        await query.answer("⏭️ تم التخطي!")
+        if q_num < total_q:
+            await _safe_edit_message(
+                query,
+                f"{base_text}\n\n⏳ <b>السؤال القادم ({q_num + 1}/{total_q}) بعد: 03...</b>",
+                InlineKeyboardMarkup([]),
+            )
+            _cancel_battle_task(chat_id, message_id)
+            battle_tasks[rkey] = asyncio.create_task(
+                _countdown_and_next_question(
+                    context.bot, chat_id, message_id, base_text, q_num + 1, total_q
+                )
+            )
+        else:
+            final_text = (
+                f"{base_text}\n\n"
+                f"🏁 <b>انتهى تحدي اليوم ({total_q}/{total_q})!</b>\n"
+                "موعدنا غداً مع أسئلة جديدة ونقاط جديدة! 👓⚡️"
+            )
+            await _safe_edit_message(query, final_text, _build_battle_finished_keyboard())
         return
 
     if action == "ans" and len(parts) == 4:
         rkey = (chat_id, message_id)
         round_state = battle_rounds.get(rkey)
         if not round_state:
-            await query.answer(
-                "⌛ انتهت هاد الجولة! اضغط على جولة جديدة.", show_alert=True
-            )
+            await query.answer("⌛ انتهت هاد الجولة!", show_alert=True)
             return
 
-        if round_state.get("winner_id") is not None:
-            await query.answer(
-                "⚡ سبقوك ليها! اضغط «جولة جديدة» باش تتحدى.", show_alert=True
-            )
+        if round_state.get("finished"):
+            await query.answer("⚡ سبقوك ليها! استنى العدّاد للسؤال الجاي.", show_alert=True)
             return
 
         wrong_users: set[int] = round_state["wrong_users"]
         if user_id in wrong_users:
             await query.answer(
-                "❌ خلاص جربت وغلّطت في هاد الجولة! استنى السؤال الجاي 👓⚡️",
+                "❌ خلاص جربت وغلّطت في هاد السؤال! استنى السؤال الجاي 👓⚡️",
                 show_alert=True,
             )
             return
@@ -1219,7 +1428,7 @@ async def _handle_battle_callback(
             await query.answer()
             return
 
-        options: list[str] = round_state["options"]
+        options = round_state["options"]
         if not (0 <= chosen_idx < len(options)):
             await query.answer()
             return
@@ -1234,6 +1443,7 @@ async def _handle_battle_callback(
             return
 
         # First correct tap wins the round!
+        round_state["finished"] = True
         round_state["winner_id"] = user_id
         elapsed = max(0.1, round(time.monotonic() - round_state["started_at"], 1))
         round_state["updated_at"] = time.monotonic()
@@ -1246,24 +1456,44 @@ async def _handle_battle_callback(
         chat_board[user_id] = entry
 
         winner_mention = f'<a href="tg://user?id={user_id}">{html.escape(winner_name)}</a>'
-        correct_idx = round_state["correct"]
+        q_num = int(round_state["q_num"])
+        total_q = int(round_state["total_q"])
+        correct_idx = int(round_state["correct"])
         praise = random.choice(PRAISE_MESSAGES)
 
-        win_text = (
-            f"⚡ <b>انتهت الجولة!</b> | {html.escape(round_state['badge'])}\n\n"
-            f"🏆 <b>بطل الجولة:</b> {winner_mention} (⏱️ <code>{elapsed}s</code>)\n"
+        base_win_text = (
+            f"⚡ <b>انتهى السؤال ({q_num}/{total_q})!</b>\n\n"
+            f"🏆 <b>بطل السؤال:</b> {winner_mention} (⏱️ <code>{elapsed}s</code>)\n"
             f"💬 {praise}\n\n"
             f"❓ {html.escape(round_state['question'])}\n"
             f"✔️ <b>الإجابة الصحيحة:</b> <b>{_letter_for_index(correct_idx)}.</b> "
             f"{html.escape(options[correct_idx])}\n"
             f"💡 <b>الشرح:</b> {html.escape(round_state['explanation'])}\n\n"
-            f"<blockquote><b>🏆 ترتيب الخباشين (Top 5):</b>\n"
+            f"<blockquote><b>🏆 ترتيب الخباشين اليومي (Top 5):</b>\n"
             f"{_format_leaderboard_lines(chat_id, limit=5)}</blockquote>"
         )
         await query.answer("🏆 مبروك! أنت الأسرع (+1 نقطة)!")
-        await _safe_edit_message(
-            query, win_text, _build_battle_result_keyboard(round_state["mode"])
-        )
+
+        if q_num < total_q:
+            await _safe_edit_message(
+                query,
+                f"{base_win_text}\n\n⏳ <b>السؤال القادم ({q_num + 1}/{total_q}) بعد: 03...</b>",
+                InlineKeyboardMarkup([]),
+            )
+            _cancel_battle_task(chat_id, message_id)
+            battle_tasks[rkey] = asyncio.create_task(
+                _countdown_and_next_question(
+                    context.bot, chat_id, message_id, base_win_text, q_num + 1, total_q
+                )
+            )
+        else:
+            final_text = (
+                f"{base_win_text}\n\n"
+                f"🏁 <b>انتهى تحدي اليوم ({total_q}/{total_q})!</b>\n"
+                f"<blockquote><b>👑 الترتيب النهائي لليوم:</b>\n"
+                f"{_format_leaderboard_lines(chat_id, limit=10)}</blockquote>"
+            )
+            await _safe_edit_message(query, final_text, _build_battle_finished_keyboard())
         return
 
     await query.answer()
