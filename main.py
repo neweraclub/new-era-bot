@@ -3,15 +3,17 @@ import logging
 import os
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, Request, Response
-from telegram import Message, Update
+from telegram import ChatMember, Message, Update, User
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -34,6 +36,14 @@ WELCOME_TEXT = (
     "اضغط على Start وبدا تخدم على روحك بلا ما تضيعلي وقتي!"
 )
 
+GROUP_WELCOME_TEMPLATE = (
+    "أهلاً بك {mention} في New Era 👓⚡️ (مع علجية المسؤولة الإدارية الصارمة).\n"
+    "<blockquote>هنا ماكانش التمسخير وماكانش التأخير!\n"
+    "• كلش يمشي بالنظام وبالمسطرة 📏\n"
+    "• اللي يخدم نيشان نعاونوه، واللي يكثر الهدرة... يعرف واش يستناه 👀</blockquote>\n"
+    "التزم بالقوانين وبدا تخدم على روحك بلا ما تضيعلي وقتي!"
+)
+
 BLOCKED_LINK_PATTERN = re.compile(
     r"(?<![a-z0-9_.-])(?:https?://)?(?:www\.)?"
     r"(?:(?:t\.me|telegram\.me|telegram\.dog)/medsparkouargula(?![a-z0-9_])(?:/[^\s]*)?"
@@ -42,9 +52,13 @@ BLOCKED_LINK_PATTERN = re.compile(
 )
 
 MAX_WARNINGS = 3
+WELCOME_DEDUP_SECONDS = 30.0
 
 # In-memory warning tracker: {chat_id: {offender_key: count}}
 warnings_store: dict[str, dict[str, int]] = {}
+
+# Deduplicate rapid chat_member + NEW_CHAT_MEMBERS events: {(chat_id, user_id): monotonic_ts}
+recent_welcomes: dict[tuple[int, int], float] = {}
 
 
 def load_config() -> tuple[str, str, str]:
@@ -126,6 +140,98 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
     except TelegramError as exc:
         logger.warning("Failed to send /start welcome message: %s", exc)
+
+
+def _is_active_member(member: ChatMember) -> bool:
+    if member.status in (
+        ChatMemberStatus.MEMBER,
+        ChatMemberStatus.OWNER,
+        ChatMemberStatus.ADMINISTRATOR,
+    ):
+        return True
+    if member.status == ChatMemberStatus.RESTRICTED:
+        return bool(getattr(member, "is_member", False))
+    return False
+
+
+def should_send_welcome(chat_id: int, user_id: int) -> bool:
+    now = time.monotonic()
+    stale_keys = [
+        key for key, ts in recent_welcomes.items() if now - ts > WELCOME_DEDUP_SECONDS
+    ]
+    for key in stale_keys:
+        recent_welcomes.pop(key, None)
+
+    key = (chat_id, user_id)
+    if key in recent_welcomes:
+        return False
+    recent_welcomes[key] = now
+    return True
+
+
+async def send_group_welcome(
+    chat_id: int,
+    user: User,
+    context: ContextTypes.DEFAULT_TYPE,
+    thread_id: Optional[int] = None,
+) -> None:
+    if user.is_bot or not should_send_welcome(chat_id, user.id):
+        return
+
+    safe_name = html.escape(user.first_name or "عضو جديد")
+    mention = f'<a href="tg://user?id={user.id}">{safe_name}</a>'
+    text = GROUP_WELCOME_TEMPLATE.format(mention=mention)
+
+    try:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            message_thread_id=thread_id,
+        )
+        logger.info("Welcomed new member %s in chat %s.", user.id, chat_id)
+    except TelegramError as exc:
+        logger.warning(
+            "Failed to send welcome message for user %s in chat %s: %s",
+            user.id,
+            chat_id,
+            exc,
+        )
+
+
+async def welcome_on_chat_member(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    chat_member = update.chat_member
+    if not chat_member:
+        return
+
+    chat = chat_member.chat
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+
+    was_member = _is_active_member(chat_member.old_chat_member)
+    is_member = _is_active_member(chat_member.new_chat_member)
+    if not was_member and is_member:
+        await send_group_welcome(chat.id, chat_member.new_chat_member.user, context)
+
+
+async def welcome_on_new_members(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if (
+        not message
+        or not chat
+        or chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP)
+        or not message.new_chat_members
+    ):
+        return
+
+    thread_id = message.message_thread_id if message.is_topic_message else None
+    for new_member in message.new_chat_members:
+        await send_group_welcome(chat.id, new_member, context, thread_id=thread_id)
 
 
 async def moderate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -243,6 +349,12 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 def build_ptb_app(bot_token: str) -> Application:
     application = Application.builder().token(bot_token).updater(None).build()
     application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(
+        ChatMemberHandler(welcome_on_chat_member, ChatMemberHandler.CHAT_MEMBER)
+    )
+    application.add_handler(
+        MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_on_new_members)
+    )
     application.add_handler(
         MessageHandler(
             (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
