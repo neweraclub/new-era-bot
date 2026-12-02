@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, Request, Response
-from telegram import ChatMember, Message, Update, User
+from telegram import ChatMember, LinkPreviewOptions, Message, Update, User
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
@@ -42,6 +42,20 @@ GROUP_WELCOME_TEMPLATE = (
     "• كلش يمشي بالنظام وبالمسطرة 📏\n"
     "• اللي يخدم نيشان نعاونوه، واللي يكثر الهدرة... يعرف واش يستناه 👀</blockquote>\n"
     "التزم بالقوانين وبدا تخدم على روحك بلا ما تضيعلي وقتي!"
+)
+
+BOT_CALL_REPLY_TEXT = (
+    "نعم، أنا <b>علجية</b> 👓⚡️ (البوت الإداري الصارم لـ New Era).\n"
+    "<blockquote>هنا كلش يمشي بالنظام وبالمسطرة 📏\n"
+    "يرجى احترام قوانين المجموعة وعدم إرسال روابط مشبوهة مثل "
+    "<code>t.me/medsparkouargula</code>.\n"
+    "• أي مخالفة تساوي حذف فوري وتحذير، وعند 3 تحذيرات = حظر مباشر 🚫</blockquote>\n"
+    "اللي يخدم نيشان مرحبا بيه، وبلا ما تضيعولي وقتي! 👀"
+)
+
+CALL_BOT_PATTERN = re.compile(
+    r"(?<![\w@])(?:@rabbatelbaytbot|3aldjia|علجي[ةه])(?!\w)",
+    re.IGNORECASE,
 )
 
 BLOCKED_LINK_PATTERN = re.compile(
@@ -92,6 +106,12 @@ def contains_blocked_link(message: Message) -> bool:
             return True
 
     return False
+
+
+def is_calling_bot(message: Message) -> bool:
+    """Return True if message mentions @RabbatElBaytBot or calls 3aldjia / علجية."""
+    text = message.text or message.caption or ""
+    return bool(text and CALL_BOT_PATTERN.search(text))
 
 
 async def is_admin_or_anonymous(
@@ -239,13 +259,42 @@ async def moderate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     chat = update.effective_chat
     user = update.effective_user
 
-    if not message or not chat or chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if not message or not chat:
         return
 
-    if not contains_blocked_link(message):
-        return
+    # 1. Link moderation in groups & supergroups takes priority over call-out replies.
+    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and contains_blocked_link(
+        message
+    ):
+        if not await is_admin_or_anonymous(update, context):
+            await _enforce_link_moderation(update, context)
+            return
 
-    if await is_admin_or_anonymous(update, context):
+    # 2. Reply when someone calls 3aldjia (ignore edits to avoid duplicate replies).
+    if update.message and is_calling_bot(update.message):
+        try:
+            await update.message.reply_text(
+                BOT_CALL_REPLY_TEXT,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+            logger.info("Replied to bot mention in chat %s.", chat.id)
+        except TelegramError as exc:
+            logger.warning(
+                "Failed to reply to bot mention in chat %s: %s",
+                chat.id,
+                exc,
+            )
+
+
+async def _enforce_link_moderation(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+
+    if not message or not chat:
         return
 
     try:
